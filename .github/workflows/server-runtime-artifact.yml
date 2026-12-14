@@ -1,0 +1,44 @@
+name: Server runtime artifact
+
+on:
+  push:
+    branches:
+      - feat/external-chromium-whisper-endpoint
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+
+      - name: Install server and web dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=t3... --filter=@t3tools/web...
+
+      - name: Build web client
+        run: vp run --filter @t3tools/web build
+
+      - name: Build server bundle and attach web client
+        run: node apps/server/scripts/cli.ts build
+
+      - name: Verify the runtime entrypoint
+        run: node apps/server/dist/bin.mjs --version
+
+      - name: Archive server runtime
+        run: |
+          mkdir -p "$RUNNER_TEMP/server-runtime"
+          tar -C apps/server -czf "$RUNNER_TEMP/server-runtime/t3-dist.tar.gz" dist
+          sha256sum "$RUNNER_TEMP/server-runtime/t3-dist.tar.gz" > "$RUNNER_TEMP/server-runtime/t3-dist.tar.gz.sha256"
+
+      - name: Upload server runtime
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: server-web-runtime-${{ github.sha }}
+          path: ${{ runner.temp }}/server-runtime/
+          retention-days: 1
