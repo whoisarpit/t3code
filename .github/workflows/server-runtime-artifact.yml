@@ -33,7 +33,7 @@ jobs:
       - name: Archive server runtime
         run: |
           mkdir -p "$RUNNER_TEMP/server-runtime"
-          tar -C apps/server -czf "$RUNNER_TEMP/server-runtime/t3-dist.tar.gz" dist
+          tar --exclude='*.map' -C apps/server -czf "$RUNNER_TEMP/server-runtime/t3-dist.tar.gz" dist
           sha256sum "$RUNNER_TEMP/server-runtime/t3-dist.tar.gz" > "$RUNNER_TEMP/server-runtime/t3-dist.tar.gz.sha256"
 
       - name: Upload server runtime
