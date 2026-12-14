@@ -11,15 +11,36 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
-      - name: Check out source
+      - name: Check out source and release tags
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
 
       - name: Install server and web dependencies
         uses: ./.github/actions/setup-ci-deps
         with:
           install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/scripts...
+
+      - name: Resolve and stamp the latest stable release version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=""
+          while IFS= read -r tag; do
+            if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              version="${tag#v}"
+              break
+            fi
+          done < <(git tag --merged HEAD --list 'v*' --sort=-version:refname)
+          if [[ -z "$version" ]]; then
+            echo "No stable release tag is reachable from this source commit." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          node scripts/update-release-package-versions.ts "$version"
 
       - name: Build web client
         run: vp run --filter @t3tools/web build
@@ -27,18 +48,63 @@ jobs:
       - name: Build server bundle and attach web client
         run: node apps/server/scripts/cli.ts build
 
-      - name: Verify the runtime entrypoint
-        run: node apps/server/dist/bin.mjs --version
+      - name: Apply production web branding
+        run: node scripts/apply-web-brand-assets.ts production apps/server/dist/client
 
-      - name: Archive server runtime
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Build resource monitor
+        run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target x86_64-unknown-linux-gnu
+
+      - name: Install Linux archive tools
+        run: sudo apt-get update && sudo apt-get install -y libatomic1 patchelf
+
+      - name: Build CLI single executable
+        run: node apps/server/scripts/cli.ts build-exe --verbose
+
+      - name: Stage resource monitor
+        shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/server-runtime"
-          tar --exclude='*.map' -C apps/server -czf "$RUNNER_TEMP/server-runtime/t3-dist.tar.gz" dist
-          sha256sum "$RUNNER_TEMP/server-runtime/t3-dist.tar.gz" > "$RUNNER_TEMP/server-runtime/t3-dist.tar.gz.sha256"
+          set -euo pipefail
+          target_dir="$RUNNER_TEMP/cli-resource-monitor/linux-x64"
+          mkdir -p "$target_dir"
+          cp native/resource-monitor/target/x86_64-unknown-linux-gnu/release/t3-resource-monitor "$target_dir/t3-resource-monitor"
+
+      - name: Build Linux CLI archive
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          node scripts/build-cli-archive.ts \
+            --platform linux \
+            --arch x64 \
+            --version "$VERSION" \
+            --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" \
+            --output-dir release-cli
+
+      - name: Smoke test Linux CLI archive
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: node scripts/smoke-cli-archive.ts --archive "release-cli/t3-${VERSION}-linux-x64.tar.gz" --expect-version "$VERSION"
+
+      - name: Verify CLI archive checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="release-cli/t3-${{ steps.version.outputs.version }}-linux-x64.tar.gz"
+          sha256sum "$archive" > "$archive.sha256"
+          sha256sum -c "$archive.sha256"
 
       - name: Upload server runtime
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: server-web-runtime-${{ github.sha }}
-          path: ${{ runner.temp }}/server-runtime/
+          path: |
+            release-cli/t3-*-linux-x64.tar.gz
+            release-cli/t3-*-linux-x64.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
           retention-days: 1
