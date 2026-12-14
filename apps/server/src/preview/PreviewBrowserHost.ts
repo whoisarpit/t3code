@@ -8,6 +8,19 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 export const SETUP_SUBCOMMAND = "browser setup";
 
 export const NO_SANDBOX_SIGNATURE = "No usable sandbox";
+
+export const BROWSER_EXECUTABLE_PATH_ENV = "T3CODE_SERVER_BROWSER_EXECUTABLE_PATH";
+const BROWSER_HEADLESS_ENV = "T3CODE_SERVER_BROWSER_HEADLESS";
+
+export const browserExecutableOverride = (env: Readonly<Record<string, string | undefined>>) =>
+  env[BROWSER_EXECUTABLE_PATH_ENV]?.trim() || undefined;
+
+export const browserHeadless = (env: Readonly<Record<string, string | undefined>>) => {
+  const value = env[BROWSER_HEADLESS_ENV];
+  if (value === undefined || value === "1") return true;
+  if (value === "0") return false;
+  throw new Error(`${BROWSER_HEADLESS_ENV} must be 0 or 1.`);
+};
 /** What chrome-headless-shell prints itself when started sandboxed as root. */
 const ROOT_SANDBOX_SIGNATURE = "Running as root without --no-sandbox";
 
@@ -116,7 +129,9 @@ export const missingLibraries = Effect.fn("PreviewBrowserHost.missingLibraries")
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const run = (command: string, args: ReadonlyArray<string>) =>
     spawner
-      .string(ChildProcess.make(command, args, { stdin: "ignore" }), { includeStderr: true })
+      .string(ChildProcess.make(command, args, { stdin: "ignore" }), {
+        includeStderr: true,
+      })
       .pipe(
         Effect.timeout("5 seconds"),
         Effect.orElseSucceed(() => ""),

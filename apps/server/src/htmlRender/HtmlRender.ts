@@ -244,6 +244,7 @@ export class HtmlRender extends Context.Service<
       | HtmlRenderFileError
       | HtmlRenderFileTooLargeError
       | Exclude<HtmlRenderPrepareError, HtmlRenderImagesNotFoundError>
+      | PreviewBrowser.PreviewBrowserExecutableError
       | PreviewBrowser.PreviewBrowserInstallError
       | PreviewBrowser.PreviewBrowserInstallingError
       | PreviewBrowser.PreviewBrowserUnsupportedError
@@ -456,7 +457,9 @@ const inlineLocalImages = Effect.fn("HtmlRender.inlineLocalImages")(function* (
         }
         readBytes += Math.ceil(bytes.byteLength / 3) * 4;
         if (readBytes > MAX_PAGE_BYTES) {
-          return yield* new HtmlRenderPageTooLargeError({ sizeBytes: readBytes });
+          return yield* new HtmlRenderPageTooLargeError({
+            sizeBytes: readBytes,
+          });
         }
         return [{ path: file.path, bytes }];
       }),
@@ -631,7 +634,9 @@ const make = Effect.gen(function* () {
     yield* rejectViewportHeight(html);
     const inlined = yield* inline(html, localImages);
     if (inlined.missing.length > 0) {
-      return yield* new HtmlRenderImagesNotFoundError({ paths: inlined.missing });
+      return yield* new HtmlRenderImagesNotFoundError({
+        paths: inlined.missing,
+      });
     }
     return inlined.html;
   });
@@ -656,7 +661,9 @@ const make = Effect.gen(function* () {
             relativePath: `${attachmentId}.html`,
           });
     if (attachmentId === null || filePath === null) {
-      return yield* new HtmlRenderStoreError({ cause: new Error("Invalid thread id.") });
+      return yield* new HtmlRenderStoreError({
+        cause: new Error("Invalid thread id."),
+      });
     }
     const baseReference: HtmlRenderReference = {
       attachmentId,

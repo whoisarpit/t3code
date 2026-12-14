@@ -92,6 +92,24 @@ sudo t3 browser setup
 
 This installs an AppArmor profile for Chrome's sandbox plus missing libraries and fonts. Never run the T3 server as root (Chrome's sandbox rejects root); if sandboxing is impossible on your host, set `T3CODE_SERVER_BROWSER_SANDBOX=0` in the server environment and restart.
 
+The server browser uses headless mode by default. To launch an installed
+Chromium-based browser in headed mode while keeping T3's browser controls and
+profiles, set `T3CODE_SERVER_BROWSER_EXECUTABLE_PATH` to its absolute executable
+path and `T3CODE_SERVER_BROWSER_HEADLESS=0` in the T3 server's environment, then
+restart the server. The executable must be compatible with Playwright's Chromium
+protocol. Headed mode needs a display available to the server, such as an
+operator-managed X server. The default executable and headless mode are unchanged
+when these settings are unset. Set `T3CODE_SERVER_BROWSER_HEADLESS=1` to keep an
+executable override headless.
+
+T3 keeps browser profile data in its own state directory when using an alternate
+executable. It does not open an existing Chrome profile. Keep Chrome's sandbox
+enabled; `T3CODE_SERVER_BROWSER_SANDBOX=0` disables it and is not required for
+these settings. On Ubuntu hosts that restrict unprivileged user namespaces,
+the AppArmor rule from `t3 browser setup` covers T3's bundled executable. An
+administrator may need to authorize the configured executable separately so
+Chrome can keep its sandbox enabled.
+
 ## Link another environment
 
 Link two T3 Code machines so agents on one can launch, message, delegate to, and manage threads on the other.

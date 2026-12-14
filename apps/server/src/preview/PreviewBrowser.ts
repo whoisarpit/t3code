@@ -19,6 +19,7 @@ import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import * as NodeCrypto from "node:crypto";
 
 import * as ServerConfig from "../config.ts";
+import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
 import { openZipArchive } from "../zipArchive.ts";
 
 // Update the version, sizes and hashes from each chrome-headless-shell zip listed at
@@ -104,13 +105,30 @@ const isInstallError = Schema.is(PreviewBrowserInstallError);
 
 export class PreviewBrowserInstallingError extends Schema.TaggedError<PreviewBrowserInstallingError>()(
   "PreviewBrowserInstallingError",
-  { downloadedBytes: Schema.Number, totalBytes: Schema.Number, unpacking: Schema.Boolean },
+  {
+    downloadedBytes: Schema.Number,
+    totalBytes: Schema.Number,
+    unpacking: Schema.Boolean,
+  },
 ) {
   override get message(): string {
     const progress = this.unpacking
       ? "unpacking"
       : `${megabytes(this.downloadedBytes)} of ${megabytes(this.totalBytes)} MB downloaded`;
     return `T3 is installing its headless browser (${progress}). Try again in a minute.`;
+  }
+}
+
+export class PreviewBrowserExecutableError extends Schema.TaggedError<PreviewBrowserExecutableError>()(
+  "PreviewBrowserExecutableError",
+  {
+    executablePath: Schema.String,
+    detail: Schema.String,
+    cause: Schema.optionalKey(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    return `T3 cannot use the configured browser executable at ${this.executablePath}: ${this.detail}`;
   }
 }
 
@@ -129,7 +147,10 @@ export class PreviewBrowser extends Context.Service<
     /** Starts installation on first call; returns progress after a bounded wait while installation continues. */
     readonly executable: Effect.Effect<
       string,
-      PreviewBrowserInstallError | PreviewBrowserInstallingError | PreviewBrowserUnsupportedError
+      | PreviewBrowserExecutableError
+      | PreviewBrowserInstallError
+      | PreviewBrowserInstallingError
+      | PreviewBrowserUnsupportedError
     >;
     readonly installed: Effect.Effect<Option.Option<string>>;
   }
@@ -137,6 +158,7 @@ export class PreviewBrowser extends Context.Service<
 
 export interface PreviewBrowserOptions {
   readonly baseDir: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
   readonly release?: PreviewBrowserRelease | null;
   /** How long a caller waits on an install in progress. Provider tool calls time out near 60s. */
   readonly wait?: Duration.Input;
@@ -167,6 +189,7 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
   const serviceScope = yield* Effect.scope;
   const platform = yield* HostProcess.Platform;
   const arch = yield* HostProcess.Architecture;
+  const env = options.env ?? {};
   const release =
     options.release === undefined ? previewBrowserRelease(platform, arch) : options.release;
   const wait = options.wait ?? "45 seconds";
@@ -193,6 +216,46 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
       Effect.orElseSucceed(() => Option.none<string>()),
     );
   };
+
+  const installedConfiguredExecutable = (executable: string) => {
+    if (!path.isAbsolute(executable)) return Effect.succeed(Option.none<string>());
+    return fs.stat(executable).pipe(
+      Effect.map((info) =>
+        info.type === "File" && (platform === "win32" || (info.mode & 0o111) !== 0)
+          ? Option.some(executable)
+          : Option.none<string>(),
+      ),
+      Effect.orElseSucceed(() => Option.none<string>()),
+    );
+  };
+
+  const configuredExecutable = Effect.fn("PreviewBrowser.configuredExecutable")(function* (
+    executable: string,
+  ) {
+    if (!path.isAbsolute(executable)) {
+      return yield* new PreviewBrowserExecutableError({
+        executablePath: executable,
+        detail: "The path must be absolute.",
+      });
+    }
+    const info = yield* fs.stat(executable).pipe(
+      Effect.mapError(
+        (cause) =>
+          new PreviewBrowserExecutableError({
+            executablePath: executable,
+            detail: "The path does not exist or cannot be read.",
+            cause,
+          }),
+      ),
+    );
+    if (info.type !== "File" || (platform !== "win32" && (info.mode & 0o111) === 0)) {
+      return yield* new PreviewBrowserExecutableError({
+        executablePath: executable,
+        detail: "The path must name an executable file.",
+      });
+    }
+    return executable;
+  });
 
   const download = Effect.fn("PreviewBrowser.download")(
     function* (release: PreviewBrowserRelease, archivePath: string) {
@@ -343,7 +406,10 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
             yield* fs.remove(target, { recursive: true, force: true });
           }).pipe(
             Effect.catch((cause) =>
-              Effect.logWarning("Could not remove an old preview browser.", { name, cause }),
+              Effect.logWarning("Could not remove an old preview browser.", {
+                name,
+                cause,
+              }),
             ),
           ),
         { discard: true },
@@ -383,7 +449,10 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
                         _tag: "failed",
                         error: Option.getOrElse(
                           Cause.findErrorOption(exit.cause),
-                          () => new PreviewBrowserInstallError({ detail: "The install stopped." }),
+                          () =>
+                            new PreviewBrowserInstallError({
+                              detail: "The install stopped.",
+                            }),
                         ),
                       };
                 }),
@@ -405,7 +474,10 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
       }),
     );
 
+  const override = PreviewBrowserHost.browserExecutableOverride(env);
+
   const executable = Effect.gen(function* () {
+    if (override !== undefined) return yield* configuredExecutable(override);
     if (release === null) {
       return yield* new PreviewBrowserUnsupportedError({ platform, arch });
     }
@@ -433,7 +505,12 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
     }
   }).pipe(Effect.withSpan("PreviewBrowser.executable"));
 
-  const installed = release === null ? Effect.succeedNone : installedExecutable(release);
+  const installed =
+    override !== undefined
+      ? installedConfiguredExecutable(override)
+      : release === null
+        ? Effect.succeedNone
+        : installedExecutable(release);
 
   return PreviewBrowser.of({ executable, installed });
 });
@@ -442,6 +519,7 @@ export const layer = Layer.effect(
   PreviewBrowser,
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
-    return yield* makePreviewBrowser({ baseDir: config.baseDir });
+    const env = yield* HostProcess.Environment;
+    return yield* makePreviewBrowser({ baseDir: config.baseDir, env });
   }),
 );

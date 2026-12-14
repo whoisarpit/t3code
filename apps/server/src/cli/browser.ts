@@ -31,11 +31,18 @@ const runStep = Effect.fn("browserSetup.runStep")(function* (
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const exitCode = yield* spawner
     .exitCode(
-      ChildProcess.make(command, args, { stdin: "inherit", stdout: "inherit", stderr: "inherit" }),
+      ChildProcess.make(command, args, {
+        stdin: "inherit",
+        stdout: "inherit",
+        stderr: "inherit",
+      }),
     )
     .pipe(Effect.mapError((cause) => new BrowserSetupStepError({ step, detail: String(cause) })));
   if (exitCode !== 0) {
-    return yield* new BrowserSetupStepError({ step, detail: `${command} exited with ${exitCode}` });
+    return yield* new BrowserSetupStepError({
+      step,
+      detail: `${command} exited with ${exitCode}`,
+    });
   }
 });
 
@@ -47,7 +54,10 @@ const setupBaseDir = Effect.fn("browserSetup.baseDir")(function* (explicit: Opti
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const entry = yield* spawner
     .string(
-      ChildProcess.make("getent", ["passwd", env.SUDO_USER], { stdin: "ignore", stderr: "ignore" }),
+      ChildProcess.make("getent", ["passwd", env.SUDO_USER], {
+        stdin: "ignore",
+        stderr: "ignore",
+      }),
     )
     .pipe(Effect.orElseSucceed(() => ""));
   const home = entry.trim().split(":")[5];
@@ -71,9 +81,21 @@ const aptOffers = Effect.fn("browserSetup.aptOffers")(function* (name: string) {
   return candidate !== undefined && candidate !== "(none)";
 });
 
-const installedBrowser = Effect.fn("browserSetup.installedBrowser")(function* (baseDir: string) {
+const installedBrowser = Effect.fn("browserSetup.installedBrowser")(function* (
+  baseDir: string,
+  executableOverride: string | undefined,
+) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  if (executableOverride !== undefined) {
+    if (!path.isAbsolute(executableOverride)) return Option.none<string>();
+    const platform = yield* HostProcess.Platform;
+    const info = yield* fs.stat(executableOverride).pipe(Effect.option);
+    if (Option.isNone(info)) return Option.none();
+    return info.value.type === "File" && (platform === "win32" || (info.value.mode & 0o111) !== 0)
+      ? Option.some(executableOverride)
+      : Option.none();
+  }
   const root = path.join(baseDir, "tools", "chrome-headless-shell");
   for (const platform of yield* fs.readDirectory(root).pipe(Effect.orElseSucceed(() => []))) {
     for (const version of yield* fs
@@ -110,7 +132,9 @@ const fontAvailable = Effect.gen(function* () {
 
 const FONT_PACKAGES = ["fontconfig", "fonts-liberation"];
 
-const browserSetupCommand = Command.make("setup", { baseDir: baseDirFlag }).pipe(
+const browserSetupCommand = Command.make("setup", {
+  baseDir: baseDirFlag,
+}).pipe(
   Command.withDescription(
     "Set up this Linux host for T3's browser: allow Chrome's sandbox and install its libraries and fonts.",
   ),
@@ -142,7 +166,13 @@ const browserSetupCommand = Command.make("setup", { baseDir: baseDirFlag }).pipe
         restricted && !isRoot
           ? `\nIf the browser still reports a blocked sandbox, the AppArmor profile at ${PreviewBrowserHost.APPARMOR_PROFILE_PATH} is not loaded. To load it, run:\n\n  ${setupCommand}\n`
           : "";
-      const browser = yield* installedBrowser(baseDirPath);
+      const executableOverride = PreviewBrowserHost.browserExecutableOverride(env);
+      const browser = yield* installedBrowser(baseDirPath, executableOverride);
+      if (executableOverride !== undefined && Option.isNone(browser)) {
+        return yield* Console.log(
+          `${PreviewBrowserHost.BROWSER_EXECUTABLE_PATH_ENV} must name an absolute path to an executable file.`,
+        );
+      }
       const missing = Option.isSome(browser)
         ? yield* PreviewBrowserHost.missingLibraries(browser.value)
         : [];

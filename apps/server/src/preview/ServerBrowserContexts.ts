@@ -5,9 +5,9 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import type { Browser, BrowserContext, CDPSession } from "playwright-core";
+import type { Browser, BrowserContext, CDPSession, Page } from "playwright-core";
 
-import { sandboxDisabled } from "./PreviewBrowserHost.ts";
+import { browserHeadless, sandboxDisabled } from "./PreviewBrowserHost.ts";
 
 // Playwright needs its files on disk. createRequire also resolves it from a Node SEA executable.
 const requirePlaywright = NodeModule.createRequire(import.meta.url);
@@ -27,10 +27,11 @@ interface CdpSession {
 const stubWorkerBadges = (client: Browser | BrowserContext) => {
   const { _connection: connection } = client as unknown as {
     readonly _connection?: {
-      readonly toImpl?: (
-        client: unknown,
-      ) =>
-        | { readonly _session?: CdpSession; readonly _browser?: { readonly _session?: CdpSession } }
+      readonly toImpl?: (client: unknown) =>
+        | {
+            readonly _session?: CdpSession;
+            readonly _browser?: { readonly _session?: CdpSession };
+          }
         | undefined;
     };
   };
@@ -64,7 +65,10 @@ interface Options {
   readonly diagnose?: (executable: string, cause: unknown) => Promise<unknown>;
   readonly env?: NodeJS.ProcessEnv;
   /** Names Chrome in the browser's own user agent, which is all a service worker ever sends. */
-  readonly chrome: { readonly version: string; readonly platform: NodeJS.Platform };
+  readonly chrome: {
+    readonly version: string;
+    readonly platform: NodeJS.Platform;
+  };
   /** Closes the shared browser once it has held no context for this long. */
   readonly idleBrowserMs?: number;
   readonly onContextClose?: (context: BrowserContext) => void;
@@ -96,7 +100,11 @@ const chromeUserAgent = (chrome: Options["chrome"]) => {
 /** Change user agent and Sec-CH-UA together; sites block mismatches. */
 const chromeIdentity = (
   browser: { readonly product: string; readonly userAgent: string },
-  host: { readonly platform: NodeJS.Platform; readonly arch: string; readonly release: string },
+  host: {
+    readonly platform: NodeJS.Platform;
+    readonly arch: string;
+    readonly release: string;
+  },
 ) => {
   // A launch that already named Chrome in the user agent still reports the headless product.
   const version = /^(?:Headless)?Chrome\/((\d+)[\d.]*)/.exec(browser.product);
@@ -129,13 +137,17 @@ export const presentAsChrome = async (
   host: { readonly platform: NodeJS.Platform; readonly arch: string },
 ) => {
   const browser = await cdp.send("Browser.getVersion");
-  const identity = chromeIdentity(browser, { ...host, release: NodeOS.release() });
+  const identity = chromeIdentity(browser, {
+    ...host,
+    release: NodeOS.release(),
+  });
   if (identity) await cdp.send("Emulation.setUserAgentOverride", identity);
 };
 
 export class ServerBrowserContexts {
   private readonly options: Options;
   private readonly contexts = new Map<string, Promise<BrowserContext>>();
+  private readonly initialPages = new WeakMap<BrowserContext, Page>();
   private readonly clearing = new Map<string, Promise<void>>();
   private browser: Promise<Browser> | undefined;
   private closing: Promise<void> | undefined;
@@ -161,7 +173,7 @@ export class ServerBrowserContexts {
         ...(userAgent ? [`--user-agent=${userAgent}`] : []),
       ],
       ignoreDefaultArgs: ["--enable-automation"],
-      headless: true,
+      headless: browserHeadless(env),
       // Only an explicit operator opt-out disables sandboxing. Launch errors never do.
       chromiumSandbox: !sandboxDisabled(env),
     };
@@ -248,7 +260,14 @@ export class ServerBrowserContexts {
           if (this.contexts.get(key) === pending) this.contexts.delete(key);
           this.options.onContextClose?.(context);
         });
-        for (const page of context.pages()) await page.close().catch(constVoid);
+        const pages = context.pages();
+        const keepInitialPage =
+          isolationKey === undefined && profileId !== INCOGNITO_BROWSER_PROFILE_ID;
+        const initialPage = keepInitialPage ? pages[0] : undefined;
+        if (initialPage) this.initialPages.set(context, initialPage);
+        for (const page of pages) {
+          if (page !== initialPage) await page.close().catch(constVoid);
+        }
         if (this.closing) {
           await context.close().catch(constVoid);
           throw new Error("The preview browser is closed.");
@@ -262,8 +281,20 @@ export class ServerBrowserContexts {
     return pending;
   }
 
+  async newPage(context: BrowserContext) {
+    const initialPage = this.initialPages.get(context);
+    if (initialPage) {
+      this.initialPages.delete(context);
+      if (!initialPage.isClosed()) return initialPage;
+    }
+    return context.newPage();
+  }
+
   private async createContext(profileId: string, isolationKey?: string) {
-    const contextOptions = { viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 };
+    const contextOptions = {
+      viewport: { width: 1280, height: 800 },
+      deviceScaleFactor: 2,
+    };
     if (isolationKey !== undefined || profileId === INCOGNITO_BROWSER_PROFILE_ID) {
       return this.sharedContext(contextOptions);
     }
@@ -306,7 +337,10 @@ export class ServerBrowserContexts {
   async connectDesktopPage(endpoint: string) {
     const { chromium } = loadPlaywright();
     // Only a same-machine desktop backend gets the browser channel, so uploads can pass file paths.
-    const browser = await chromium.connectOverCDP(endpoint, { isLocal: true, timeout: 15_000 });
+    const browser = await chromium.connectOverCDP(endpoint, {
+      isLocal: true,
+      timeout: 15_000,
+    });
     const page = browser.contexts().flatMap((context) => context.pages())[0];
     if (!page) {
       await browser.close().catch(constVoid);
@@ -327,7 +361,10 @@ export class ServerBrowserContexts {
         const context = await pending.catch(() => undefined);
         await context?.close();
       }
-      await NodeFSP.rm(this.profileDirectory(profileId), { recursive: true, force: true });
+      await NodeFSP.rm(this.profileDirectory(profileId), {
+        recursive: true,
+        force: true,
+      });
     })();
     this.clearing.set(key, clearing);
     try {
