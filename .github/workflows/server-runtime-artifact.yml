@@ -19,7 +19,7 @@ jobs:
       - name: Install server and web dependencies
         uses: ./.github/actions/setup-ci-deps
         with:
-          install-args: --filter=t3... --filter=@t3tools/web...
+          install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/scripts...
 
       - name: Build web client
         run: vp run --filter @t3tools/web build
